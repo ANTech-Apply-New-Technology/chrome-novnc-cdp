@@ -24,9 +24,14 @@ def _norm_ip(addr):
     if not addr:
         return addr
     try:
-        return str(ipaddress.ip_address(addr.split('%', 1)[0]))
+        ip = ipaddress.ip_address(addr.split('%', 1)[0])
     except ValueError:
         return addr
+    # A dual-stack '::' listener reports an IPv4 peer as ::ffff:a.b.c.d, while DNS
+    # returns a.b.c.d: compare the plain IPv4 form. Railway's private network is
+    # IPv6-only, so this first showed on a Docker IPv4 network (ant-srv-001).
+    mapped = getattr(ip, 'ipv4_mapped', None)
+    return str(mapped if mapped is not None else ip)
 
 
 def _is_loopback_ip(ip):

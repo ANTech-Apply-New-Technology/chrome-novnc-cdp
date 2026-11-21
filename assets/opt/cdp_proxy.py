@@ -9,8 +9,10 @@ from urllib.parse import urlparse, urlunparse, parse_qs, quote
 from aiohttp import web, ClientSession, WSMsgType
 
 # 設定 (settings)
-# ANTech: bind on '::' (dual-stack) so Railway IPv6 private networking works.
-# On Linux a single AF_INET6 socket with '::' also accepts IPv4-mapped clients.
+# ANTech: bind on '::' (dual-stack) so Railway IPv6 private networking works and
+# IPv4 siblings (a plain Docker network) work too. asyncio's create_server, which
+# web.TCPSite uses, forces IPV6_V6ONLY=1 on every AF_INET6 socket, so main() opens
+# the socket itself with V6ONLY=0 (same fix as browser-use/run.py).
 LISTEN_HOST = '::'
 LISTEN_PORT = 9222
 TARGET_HOST = 'localhost'
@@ -78,9 +80,14 @@ def _norm_ip(addr):
     if not addr:
         return addr
     try:
-        return str(ipaddress.ip_address(addr.split('%', 1)[0]))
+        ip = ipaddress.ip_address(addr.split('%', 1)[0])
     except ValueError:
         return addr
+    # A dual-stack '::' listener reports an IPv4 peer as ::ffff:a.b.c.d, while DNS
+    # returns a.b.c.d: compare the plain IPv4 form. Railway's private network is
+    # IPv6-only, so this first showed on a Docker IPv4 network (ant-srv-001).
+    mapped = getattr(ip, 'ipv4_mapped', None)
+    return str(mapped if mapped is not None else ip)
 
 
 def _resolve_allowed_ips(force=False):
@@ -329,8 +336,12 @@ async def proxy_websocket(request):
     # ターゲットへのWebSocket接続を準備
     # ANTech: strip our ?token= param before forwarding upstream.
     target_url = f"ws://{TARGET_HOST}:{TARGET_PORT}{_forward_path_qs(request)}"
-    headers = dict(request.headers)
-    headers['Host'] = f'{TARGET_HOST}:{TARGET_PORT}'
+    # ANTech: forward NO client handshake headers, only the Host. Copying them all
+    # passed the client's Sec-WebSocket-Extensions (permessage-deflate) to Chrome,
+    # which then compressed its frames although aiohttp (compress=0) had not
+    # negotiated it: every first reply failed with "Received frame with non-zero
+    # reserved bits" (Chrome 159, ant-srv-001, 2026-11-21).
+    headers = {'Host': f'{TARGET_HOST}:{TARGET_PORT}'}
 
     async with ClientSession() as session:
         try:
@@ -443,7 +454,11 @@ async def main():
     app.router.add_route('*', '/{path:.*}', handle_request)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, LISTEN_HOST, LISTEN_PORT)
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    sock.bind((LISTEN_HOST, LISTEN_PORT))
+    site = web.SockSite(runner, sock)
     await site.start()
     logging.info(f"CDP reverse proxy started on http://{LISTEN_HOST}:{LISTEN_PORT}")
     # サーバーを永続的に実行
